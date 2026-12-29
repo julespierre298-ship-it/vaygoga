@@ -1,0 +1,149 @@
+name: Build VAYGO Android APK
+
+on:
+  workflow_dispatch:
+    inputs:
+      archive_name:
+        description: "Nom du ZIP VAYGO à décompresser (laisser vide pour détecter automatiquement)"
+        required: false
+        default: ""
+  push:
+    branches:
+      - main
+      - master
+
+permissions:
+  contents: read
+
+jobs:
+  build-apk:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Récupérer le dépôt GitHub
+        uses: actions/checkout@v4
+
+      - name: Décompresser d'abord l'archive VAYGO
+        id: source
+        shell: bash
+        env:
+          ARCHIVE_INPUT: ${{ github.event.inputs.archive_name }}
+        run: |
+          set -euo pipefail
+
+          EXTRACT_DIR="$RUNNER_TEMP/vaygo-extracted"
+          mkdir -p "$EXTRACT_DIR"
+
+          # Si un ZIP VAYGO est présent dans le dépôt, on l'extrait en priorité.
+          if [ -n "${ARCHIVE_INPUT:-}" ]; then
+            ZIP_PATH="$GITHUB_WORKSPACE/$ARCHIVE_INPUT"
+            if [ ! -f "$ZIP_PATH" ]; then
+              echo "::error::Archive introuvable : $ARCHIVE_INPUT"
+              exit 1
+            fi
+          else
+            ZIP_PATH="$(find "$GITHUB_WORKSPACE" -maxdepth 3 -type f \
+              \( -iname 'VAYGO*.zip' -o -iname '*VAYGO*.ZIP' \) \
+              -not -path '*/.git/*' | head -n 1 || true)"
+          fi
+
+          if [ -n "${ZIP_PATH:-}" ] && [ -f "$ZIP_PATH" ]; then
+            echo "Archive détectée : $ZIP_PATH"
+            unzip -q "$ZIP_PATH" -d "$EXTRACT_DIR"
+            APP_DIR="$(find "$EXTRACT_DIR" -type f -name package.json \
+              -not -path '*/node_modules/*' -printf '%h\n' | head -n 1)"
+          elif [ -f "$GITHUB_WORKSPACE/package.json" ]; then
+            echo "Aucune archive ZIP trouvée : utilisation du dépôt déjà décompressé."
+            APP_DIR="$GITHUB_WORKSPACE"
+          else
+            echo "::error::Aucun ZIP VAYGO ni package.json trouvé. Ajoute l'archive VAYGO au dépôt ou pousse le projet décompressé."
+            exit 1
+          fi
+
+          if [ -z "${APP_DIR:-}" ] || [ ! -f "$APP_DIR/package.json" ]; then
+            echo "::error::Le ZIP ne contient pas de projet VAYGO valide (package.json introuvable)."
+            exit 1
+          fi
+
+          echo "Projet utilisé : $APP_DIR"
+          echo "APP_DIR=$APP_DIR" >> "$GITHUB_ENV"
+
+      - name: Installer Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Installer Java pour Android
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+
+      - name: Installer Android SDK
+        uses: android-actions/setup-android@v3
+
+      - name: Vérifier la configuration VAYGO
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$APP_DIR"
+
+          test -f capacitor.config.ts || {
+            echo "::error::capacitor.config.ts est absent."
+            exit 1
+          }
+
+          grep -q 'https://vaygo241.netlify.app' capacitor.config.ts || {
+            echo "::error::L'adresse du site doit être https://vaygo241.netlify.app"
+            exit 1
+          }
+
+          test -s assets/icon-only.png || {
+            echo "::error::assets/icon-only.png est absent ou vide."
+            exit 1
+          }
+
+          test -s out/index.html || {
+            echo "::error::out/index.html est absent. Le dossier webDir configuré pour Capacitor doit exister."
+            exit 1
+          }
+
+      - name: Installer les dépendances du projet
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$APP_DIR"
+          if [ -f package-lock.json ]; then
+            npm ci --no-audit --no-fund
+          else
+            npm install --no-audit --no-fund
+          fi
+
+      - name: Préparer le projet Android Capacitor
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$APP_DIR"
+
+          if [ ! -d android ]; then
+            npx cap add android
+          fi
+
+          npx capacitor-assets generate --android
+          npx cap sync android
+
+      - name: Compiler l'APK
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$APP_DIR/android"
+          chmod +x gradlew
+          ./gradlew assembleDebug
+
+      - name: Publier l'APK installable
+        uses: actions/upload-artifact@v4
+        with:
+          name: VAYGO-Android-APK
+          path: ${{ env.APP_DIR }}/android/app/build/outputs/apk/debug/app-debug.apk
+          if-no-files-found: error
+          retention-days: 30
