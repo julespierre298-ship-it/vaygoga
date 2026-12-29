@@ -118,6 +118,11 @@ jobs:
             exit 1
           }
 
+          test -s assets/android-res/mipmap-anydpi-v26/ic_launcher.xml || {
+            echo "::error::Nouvelle icône absente : le ZIP du dépôt est l'ancien."
+            exit 1
+          }
+
           test -s out/index.html || {
             echo "::error::out/index.html absent. Le dossier webDir Capacitor doit être présent dans l'archive."
             exit 1
@@ -160,6 +165,8 @@ jobs:
           fi
 
           npx capacitor-assets generate --android
+          # Remplace l'icône par défaut par le logo VAYGO (après la génération).
+          cp -r assets/android-res/. android/app/src/main/res/
           npx cap sync android
 
       - name: Compiler l'APK
