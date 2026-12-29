@@ -4,13 +4,11 @@ on:
   workflow_dispatch:
     inputs:
       archive_name:
-        description: "Nom du ZIP VAYGO à décompresser (laisser vide pour détecter automatiquement)"
+        description: "Nom du ZIP VAYGO (laisser vide pour détecter automatiquement)"
         required: false
-        default: ""
+        default: "VAYGO-Android-GitHub-CORRIGE.zip"
   push:
-    branches:
-      - main
-      - master
+    branches: [main, master]
 
 permissions:
   contents: read
@@ -23,8 +21,8 @@ jobs:
       - name: Récupérer le dépôt GitHub
         uses: actions/checkout@v4
 
-      - name: Décompresser d'abord l'archive VAYGO
-        id: source
+      # Cette étape est volontairement placée avant l'installation Android.
+      - name: Décompresser automatiquement le projet VAYGO
         shell: bash
         env:
           ARCHIVE_INPUT: ${{ github.event.inputs.archive_name }}
@@ -34,38 +32,34 @@ jobs:
           EXTRACT_DIR="$RUNNER_TEMP/vaygo-extracted"
           mkdir -p "$EXTRACT_DIR"
 
-          # Si un ZIP VAYGO est présent dans le dépôt, on l'extrait en priorité.
-          if [ -n "${ARCHIVE_INPUT:-}" ]; then
+          ZIP_PATH=""
+          if [ -n "${ARCHIVE_INPUT:-}" ] && [ -f "$GITHUB_WORKSPACE/$ARCHIVE_INPUT" ]; then
             ZIP_PATH="$GITHUB_WORKSPACE/$ARCHIVE_INPUT"
-            if [ ! -f "$ZIP_PATH" ]; then
-              echo "::error::Archive introuvable : $ARCHIVE_INPUT"
-              exit 1
-            fi
+          elif [ -n "${ARCHIVE_INPUT:-}" ] && [ "$ARCHIVE_INPUT" != "VAYGO-Android-GitHub-CORRIGE.zip" ]; then
+            echo "::error::Archive demandée introuvable : $ARCHIVE_INPUT"
+            exit 1
           else
-            ZIP_PATH="$(find "$GITHUB_WORKSPACE" -maxdepth 3 -type f \
-              \( -iname 'VAYGO*.zip' -o -iname '*VAYGO*.ZIP' \) \
-              -not -path '*/.git/*' | head -n 1 || true)"
+            ZIP_PATH="$(find "$GITHUB_WORKSPACE" -maxdepth 4 -type f -iname 'VAYGO*.zip' -not -path '*/.git/*' | head -n 1 || true)"
           fi
 
-          if [ -n "${ZIP_PATH:-}" ] && [ -f "$ZIP_PATH" ]; then
-            echo "Archive détectée : $ZIP_PATH"
+          if [ -n "$ZIP_PATH" ] && [ -f "$ZIP_PATH" ]; then
+            echo "Décompression de : $ZIP_PATH"
             unzip -q "$ZIP_PATH" -d "$EXTRACT_DIR"
-            APP_DIR="$(find "$EXTRACT_DIR" -type f -name package.json \
-              -not -path '*/node_modules/*' -printf '%h\n' | head -n 1)"
+            APP_DIR="$(find "$EXTRACT_DIR" -type f -name package.json -not -path '*/node_modules/*' -printf '%h\n' | head -n 1)"
           elif [ -f "$GITHUB_WORKSPACE/package.json" ]; then
-            echo "Aucune archive ZIP trouvée : utilisation du dépôt déjà décompressé."
+            echo "Aucun ZIP trouvé : le dépôt contient déjà le projet décompressé."
             APP_DIR="$GITHUB_WORKSPACE"
           else
-            echo "::error::Aucun ZIP VAYGO ni package.json trouvé. Ajoute l'archive VAYGO au dépôt ou pousse le projet décompressé."
+            echo "::error::Archive VAYGO introuvable. Ajoute VAYGO-Android-GitHub-CORRIGE.zip à la racine du dépôt GitHub."
             exit 1
           fi
 
           if [ -z "${APP_DIR:-}" ] || [ ! -f "$APP_DIR/package.json" ]; then
-            echo "::error::Le ZIP ne contient pas de projet VAYGO valide (package.json introuvable)."
+            echo "::error::Le ZIP ne contient pas de projet valide : package.json introuvable."
             exit 1
           fi
 
-          echo "Projet utilisé : $APP_DIR"
+          echo "Projet VAYGO prêt : $APP_DIR"
           echo "APP_DIR=$APP_DIR" >> "$GITHUB_ENV"
 
       - name: Installer Node.js
@@ -73,14 +67,37 @@ jobs:
         with:
           node-version: 22
 
-      - name: Installer Java pour Android
+      - name: Installer Java
         uses: actions/setup-java@v4
         with:
           distribution: temurin
           java-version: "21"
 
-      - name: Installer Android SDK
-        uses: android-actions/setup-android@v3
+      # On utilise le SDK Android déjà présent sur le runner GitHub.
+      # On installe uniquement les paquets actuels et nécessaires.
+      # Ne pas demander le paquet historique "tools" : il n'est plus disponible.
+      - name: Installer les composants Android nécessaires
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          SDK_ROOT="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+          SDKMANAGER="$(find "$SDK_ROOT/cmdline-tools" -type f -name sdkmanager 2>/dev/null | sort -V | tail -n 1)"
+
+          if [ -z "$SDKMANAGER" ]; then
+            echo "::error::sdkmanager introuvable dans $SDK_ROOT/cmdline-tools."
+            exit 1
+          fi
+
+          echo "ANDROID_HOME=$SDK_ROOT" >> "$GITHUB_ENV"
+          echo "ANDROID_SDK_ROOT=$SDK_ROOT" >> "$GITHUB_ENV"
+          echo "$SDK_ROOT/platform-tools" >> "$GITHUB_PATH"
+
+          yes | "$SDKMANAGER" --sdk_root="$SDK_ROOT" --licenses >/dev/null || true
+          "$SDKMANAGER" --sdk_root="$SDK_ROOT" \
+            "platform-tools" \
+            "platforms;android-35" \
+            "build-tools;35.0.0"
 
       - name: Vérifier la configuration VAYGO
         shell: bash
@@ -88,23 +105,21 @@ jobs:
           set -euo pipefail
           cd "$APP_DIR"
 
-          test -f capacitor.config.ts || {
-            echo "::error::capacitor.config.ts est absent."
-            exit 1
-          }
+          test -f package.json
+          test -f capacitor.config.ts
 
           grep -q 'https://vaygo241.netlify.app' capacitor.config.ts || {
-            echo "::error::L'adresse du site doit être https://vaygo241.netlify.app"
+            echo "::error::L'adresse doit être https://vaygo241.netlify.app"
             exit 1
           }
 
           test -s assets/icon-only.png || {
-            echo "::error::assets/icon-only.png est absent ou vide."
+            echo "::error::Icône VAYGO absente : assets/icon-only.png"
             exit 1
           }
 
           test -s out/index.html || {
-            echo "::error::out/index.html est absent. Le dossier webDir configuré pour Capacitor doit exister."
+            echo "::error::out/index.html absent. Le dossier webDir Capacitor doit être présent dans l'archive."
             exit 1
           }
 
@@ -119,7 +134,7 @@ jobs:
             npm install --no-audit --no-fund
           fi
 
-      - name: Préparer le projet Android Capacitor
+      - name: Préparer Android avec Capacitor
         shell: bash
         run: |
           set -euo pipefail
