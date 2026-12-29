@@ -123,12 +123,27 @@ jobs:
             exit 1
           }
 
+      - name: Corriger les versions des plugins Capacitor
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$APP_DIR"
+
+          # Les plugins officiels doivent avoir une version compatible avec Capacitor 7.
+          # 7.4.3 n'existe pas pour @capacitor/geolocation ni pour push-notifications.
+          npm pkg set 'dependencies.@capacitor/geolocation=^7.1.8'
+          npm pkg set 'dependencies.@capacitor/push-notifications=^7.0.7'
+
+          echo "Versions des plugins Capacitor corrigées :"
+          npm pkg get 'dependencies.@capacitor/geolocation' 'dependencies.@capacitor/push-notifications'
+
       - name: Installer les dépendances du projet
         shell: bash
         run: |
           set -euo pipefail
           cd "$APP_DIR"
           if [ -f package-lock.json ]; then
+            npm install --package-lock-only --no-audit --no-fund
             npm ci --no-audit --no-fund
           else
             npm install --no-audit --no-fund
